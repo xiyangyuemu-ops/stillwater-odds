@@ -154,14 +154,29 @@ def main():
                     position_effect="open")
         order = res.get("order", {})
         filled = float(order.get("filled_qty") or 0)
-        if filled > 0:
+        # predicted.gg settles orders asynchronously: place() routinely
+        # returns status="accepted" with filled_qty=0. An accepted order
+        # must still start the tranche-gap clock, otherwise the next run
+        # re-adds the same name immediately and staging collapses.
+        accepted = order.get("status") in ("accepted", "filled",
+                                           "partially_filled")
+        if accepted or filled > 0:
+            booked_qty = filled if filled > 0 else qty
             last_add[sym] = now
+            # Book the full tranche at the ask estimate until the async
+            # fill lands in positions(); next run reconciles from venue
+            # state, so this only bounds intra-run exposure and pacing.
+            est_cost = booked_qty * c["ask"]
             if sym in held:
-                held[sym]["market_value"] = str(current + filled * c["ask"])
+                held_qty = float(held[sym].get("qty") or 0)
+                held[sym]["qty"] = str(held_qty + booked_qty)
+                held[sym]["market_value"] = str(current + est_cost)
             else:
-                held[sym] = {"symbol": sym, "qty": str(filled),
-                             "market_value": str(filled * c["ask"])}
-            deployed += filled * c["ask"]
+                held[sym] = {"symbol": sym, "qty": str(booked_qty),
+                             "market_value": str(est_cost)}
+            deployed += est_cost
+            log(f"add {sym} qty={booked_qty:.2f} status={order.get('status')} "
+                f"filled={filled:.2f} est_cost={est_cost:.2f}")
     save_state(st)
     log(f"done held={len(held)} deployed~{deployed:.2f}")
 
