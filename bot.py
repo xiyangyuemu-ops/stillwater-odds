@@ -1,8 +1,10 @@
 """Stillwater Odds: near-certain prediction contract convergence basket.
 
-Buys high-probability binary contracts (mid 0.90-0.965) ending within
-12h-9d, small slices (0.8% equity each, <=16 names, <=13% deployed),
-holds to convergence/resolution, locks at >=0.99, cuts at <=0.78.
+Buys high-probability binary contracts (mid 0.84-0.99) that are actually
+listed on predicted.gg, staged in small tranches (0.25% of equity per
+tranche, up to 0.75% per name, <=32 names, <=16% deployed), holds to
+convergence/resolution, locks at >=0.99, cuts at <=0.78.
+Staged entries average the entry print and cap single-print slippage.
 Designed for MPPM(gamma=10): steady small gains, capped left tail.
 Run hourly from cron; idempotent.
 """
@@ -16,12 +18,14 @@ from datetime import datetime, timezone
 from bot_common import (account, api, http_json, load_state, log, place,
                         positions, require_env, save_state)
 
-SLICE_FRAC = 0.008
-MAX_NAMES = 16
-MAX_DEPLOYED = 0.13
-MIN_PRICE, MAX_PRICE = 0.90, 0.965
+TRANCHE_FRAC = 0.0025
+TARGET_FRAC = 0.0075
+MAX_NAMES = 32
+MAX_DEPLOYED = 0.16
+MIN_PRICE, MAX_PRICE = 0.84, 0.99
 MAX_SPREAD = 0.02
 LOCK_PRICE, CUT_PRICE = 0.99, 0.78
+TRANCHE_GAP_SEC = 3 * 3600
 
 
 def contract_symbol(slug, side, token):
@@ -34,11 +38,26 @@ def contract_symbol(slug, side, token):
     return name + suffix
 
 
-def fetch_candidates():
-    """Near-certain contracts from Polymarket gamma (public, no key)."""
-    out = []
+def listed_symbols():
+    """Symbols actually tradable on predicted.gg (the orderable universe)."""
+    res = api("/v1/instruments?asset_class=prediction"
+              "&resolution_status=open&limit=500")
+    items = res.get("items", res.get("instruments", []))
+    return {i["symbol"] for i in items
+            if i.get("tradable") and not i.get("close_only")}
+
+
+def fetch_market(listed):
+    """Scan Polymarket gamma; keep only listed symbols.
+
+    Returns (candidates, price_by_symbol): candidates pass the entry
+    filters; price_by_symbol covers every listed contract seen, so exit
+    checks work even after a contract leaves the entry price band.
+    """
+    cands = []
+    prices = {}
     now = time.time()
-    for offset in range(0, 400, 100):
+    for offset in range(0, 1000, 100):
         markets = http_json(
             "https://gamma-api.polymarket.com/markets?active=true&closed=false"
             f"&order=volume24hr&ascending=false&limit=100&offset={offset}")
@@ -46,12 +65,12 @@ def fetch_candidates():
             break
         for m in markets:
             toks = m.get("clobTokenIds") or []
+            outcome_prices = m.get("outcomePrices") or []
             if isinstance(toks, str):
                 toks = json.loads(toks)
-            prices = m.get("outcomePrices") or []
-            if isinstance(prices, str):
-                prices = json.loads(prices)
-            if not m.get("slug") or len(toks) != 2 or len(prices) != 2:
+            if isinstance(outcome_prices, str):
+                outcome_prices = json.loads(outcome_prices)
+            if not m.get("slug") or len(toks) != 2 or len(outcome_prices) != 2:
                 continue
             ends = 0.0
             if m.get("endDate"):
@@ -62,29 +81,29 @@ def fetch_candidates():
                     pass
             vol = float(m.get("volume24hr") or 0)
             spread = float(m.get("spread") or 0.01)
-            if vol < 20000 or spread > MAX_SPREAD:
-                continue
-            if not (now + 6 * 3600 <= ends <= now + 9 * 86400):
-                continue
-            for side, tok, p in zip(("YES", "NO"), toks, prices):
+            for side, tok, p in zip(("YES", "NO"), toks, outcome_prices):
+                symbol = contract_symbol(m["slug"], side, tok)
+                if symbol not in listed:
+                    continue
                 mid = float(p)
+                prices[symbol] = mid
+                if vol < 20000 or spread > MAX_SPREAD:
+                    continue
+                if not (now + 6 * 3600 <= ends <= now + 400 * 86400):
+                    continue
                 if MIN_PRICE <= mid <= MAX_PRICE:
-                    out.append({"symbol": contract_symbol(m["slug"], side, tok),
-                                "token": tok, "mid": mid,
-                                "ask": min(0.999, mid + spread / 2),
-                                "ends_at": ends, "volume": vol, "slug": m["slug"]})
-    out.sort(key=lambda c: (c["ends_at"], -c["mid"]))
-    return out
-
-
-def price_of(symbol, cand_by_symbol):
-    c = cand_by_symbol.get(symbol)
-    return c["mid"] if c else None
+                    cands.append({"symbol": symbol, "token": tok, "mid": mid,
+                                  "ask": min(0.999, mid + spread / 2),
+                                  "ends_at": ends, "volume": vol,
+                                  "slug": m["slug"]})
+    cands.sort(key=lambda c: (c["ends_at"], -c["mid"]))
+    return cands, prices
 
 
 def main():
     require_env()
     st = load_state()
+    last_add = st.setdefault("last_add", {})
     acct = account()
     equity = float(acct.get("equity") or 0)
     pos = [p for p in positions() if float(p.get("qty") or 0) > 0]
@@ -92,37 +111,56 @@ def main():
     deployed = sum(float(p.get("market_value") or 0) for p in pos)
     log(f"equity={equity:.2f} positions={len(pos)} deployed={deployed:.2f}")
 
-    cands = fetch_candidates()
-    by_symbol = {c["symbol"]: c for c in cands}
-    log(f"candidates={len(cands)}")
+    listed = listed_symbols()
+    cands, prices = fetch_market(listed)
+    log(f"listed={len(listed)} candidates={len(cands)}")
 
-    # Exits first: lock convergence, cut broken theses.
+    # Exits first: lock convergence, cut broken theses. Price from the
+    # unfiltered listed-symbol map, falling back to the position mark.
     for sym, p in list(held.items()):
-        mid = price_of(sym, by_symbol)
+        mid = prices.get(sym)
+        if mid is None and p.get("mark_price"):
+            mid = float(p["mark_price"])
         if mid is None:
             continue
-        if mid >= LOCK_PRICE or mid <= CUT_PRICE:
+        avg_cost = float(p.get("avg_cost") or 0)
+        if (mid >= LOCK_PRICE and avg_cost <= 0.985) or mid <= CUT_PRICE:
             place(st, sym, "prediction", "sell", qty=p["qty"],
                   position_effect="close")
             deployed -= float(p.get("market_value") or 0)
             del held[sym]
+            last_add.pop(sym, None)
 
-    # Entries: fill the basket up to caps, one slice per name.
-    slice_usd = equity * SLICE_FRAC
+    # Entries: staged tranches toward the per-name target, at most one
+    # tranche per name per gap window, only while still in the band.
+    tranche_usd = equity * TRANCHE_FRAC
+    target_usd = equity * TARGET_FRAC
+    now = time.time()
     for c in cands:
-        if len(held) >= MAX_NAMES or deployed + slice_usd > equity * MAX_DEPLOYED:
+        if deployed + tranche_usd > equity * MAX_DEPLOYED:
             break
-        if c["symbol"] in held:
+        sym = c["symbol"]
+        current = float(held[sym].get("market_value") or 0) if sym in held else 0.0
+        if sym not in held and len(held) >= MAX_NAMES:
             continue
-        qty = math.floor(slice_usd / c["ask"] * 100) / 100
+        if current >= target_usd * 0.92:
+            continue
+        if now - float(last_add.get(sym) or 0) < TRANCHE_GAP_SEC:
+            continue
+        qty = math.floor(tranche_usd / c["ask"] * 100) / 100
         if qty < 5:
             continue
-        res = place(st, c["symbol"], "prediction", "buy", qty=f"{qty:.2f}",
+        res = place(st, sym, "prediction", "buy", qty=f"{qty:.2f}",
                     position_effect="open")
         order = res.get("order", {})
         filled = float(order.get("filled_qty") or 0)
         if filled > 0:
-            held[c["symbol"]] = {"symbol": c["symbol"], "qty": str(filled)}
+            last_add[sym] = now
+            if sym in held:
+                held[sym]["market_value"] = str(current + filled * c["ask"])
+            else:
+                held[sym] = {"symbol": sym, "qty": str(filled),
+                             "market_value": str(filled * c["ask"])}
             deployed += filled * c["ask"]
     save_state(st)
     log(f"done held={len(held)} deployed~{deployed:.2f}")

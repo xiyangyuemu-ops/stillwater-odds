@@ -3,9 +3,10 @@
 Near-certain prediction contract convergence basket for the make.fun
 predicted-predictions-week-01 race on predicted.gg (paper trading).
 
-Strategy (`bot.py`, run hourly): scan Polymarket's public books for binary
-contracts priced 0.90-0.965 ending within 12h-9d, buy diversified small
-slices (0.8% of equity each, at most 16 names, at most 13% deployed),
+Strategy (`bot.py`, run hourly): intersect Polymarket's public books with the contracts actually listed
+on predicted.gg, take binary contracts priced 0.84-0.99, and stage in
+small tranches (0.25% of equity per tranche, up to 0.75% per name, at
+most 32 names, at most 16% deployed),
 hold to convergence or resolution, lock gains at >=0.99, cut at <=0.78.
 Sizing is tuned for MPPM(gamma=10): steady small gains, capped left tail.
 
