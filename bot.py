@@ -35,20 +35,23 @@ def contract_symbol(slug, side, token):
 
 
 def fetch_candidates():
-    """Return list of dicts: symbol, token, mid, spread, ends_at, volume."""
+    """Near-certain contracts from Polymarket gamma (public, no key)."""
     out = []
-    for offset in range(0, 300, 100):
+    now = time.time()
+    for offset in range(0, 400, 100):
         markets = http_json(
             "https://gamma-api.polymarket.com/markets?active=true&closed=false"
             f"&order=volume24hr&ascending=false&limit=100&offset={offset}")
         if not isinstance(markets, list) or not markets:
             break
-        tokens, meta = [], {}
         for m in markets:
             toks = m.get("clobTokenIds") or []
             if isinstance(toks, str):
                 toks = json.loads(toks)
-            if not m.get("slug") or len(toks) != 2:
+            prices = m.get("outcomePrices") or []
+            if isinstance(prices, str):
+                prices = json.loads(prices)
+            if not m.get("slug") or len(toks) != 2 or len(prices) != 2:
                 continue
             ends = 0.0
             if m.get("endDate"):
@@ -58,33 +61,18 @@ def fetch_candidates():
                 except Exception:
                     pass
             vol = float(m.get("volume24hr") or 0)
-            for side, tok in zip(("YES", "NO"), toks):
-                sym = contract_symbol(m["slug"], side, tok)
-                tokens.append(tok)
-                meta[tok] = {"symbol": sym, "ends_at": ends, "volume": vol,
-                             "slug": m["slug"]}
-        books = {}
-        for i in range(0, len(tokens), 100):
-            chunk = tokens[i:i + 100]
-            docs = http_json("https://clob.polymarket.com/books",
-                             payload=[{"token_id": t} for t in chunk])
-            for doc in docs or []:
-                bids = [float(x["price"]) for x in doc.get("bids") or []]
-                asks = [float(x["price"]) for x in doc.get("asks") or []]
-                if bids and asks:
-                    books[doc["asset_id"]] = (max(bids), min(asks))
-        now = time.time()
-        for tok, (bid, ask) in books.items():
-            info = meta[tok]
-            mid = (bid + ask) / 2
-            if not (MIN_PRICE <= mid <= MAX_PRICE):
+            spread = float(m.get("spread") or 0.01)
+            if vol < 20000 or spread > MAX_SPREAD:
                 continue
-            if ask - bid > MAX_SPREAD or info["volume"] < 20000:
+            if not (now + 6 * 3600 <= ends <= now + 9 * 86400):
                 continue
-            if not (now + 12 * 3600 <= info["ends_at"] <= now + 9 * 86400):
-                continue
-            out.append({**info, "token": tok, "mid": mid, "bid": bid, "ask": ask})
-    # Prefer sooner resolution and higher probability.
+            for side, tok, p in zip(("YES", "NO"), toks, prices):
+                mid = float(p)
+                if MIN_PRICE <= mid <= MAX_PRICE:
+                    out.append({"symbol": contract_symbol(m["slug"], side, tok),
+                                "token": tok, "mid": mid,
+                                "ask": min(0.999, mid + spread / 2),
+                                "ends_at": ends, "volume": vol, "slug": m["slug"]})
     out.sort(key=lambda c: (c["ends_at"], -c["mid"]))
     return out
 
